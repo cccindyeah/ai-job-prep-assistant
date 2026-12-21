@@ -7,7 +7,7 @@ STAGES = ['個人資料庫','職缺分析','履歷修改','模擬面試','成果
 STATUSES = ['準備中','已投遞','收到面試邀約','已錄取','未錄取','暫停']
 
 def new_db():
-    return {'original_resume':'','confirmed_updates':[]}
+    return {'original_resume':'','confirmed_updates':[],'work_experiences':[],'resume_apply_history':[]}
 
 def now():
     return datetime.now(timezone.utc).isoformat(timespec='seconds')
@@ -31,6 +31,93 @@ def text(value):
     if not isinstance(value,str): raise ValueError('文字格式錯誤')
     return value
 
+def fact_time():
+    return datetime.now(timezone.utc).isoformat(timespec='microseconds')
+
+
+def normalize_experience(d):
+    if not isinstance(d,dict): raise ValueError('工作經歷格式錯誤')
+    out={k:text(d.get(k,'')).strip() for k in ('company','title','period','details','replaces','id','updated_at')}
+    if not all(out[k] for k in ('company','title','details')): raise ValueError('請填寫公司、職稱及工作內容。')
+    if not out['id']: raise ValueError('工作經歷缺少識別碼')
+    return out
+
+
+def save_experience(db, company, title, period, details, replaces='', experience_id=None):
+    records=db.setdefault('work_experiences',[])
+    entry=normalize_experience(dict(company=company,title=title,period=period,details=details,replaces=replaces,id=experience_id or uuid4().hex,updated_at=fact_time()))
+    if experience_id is None:
+        if any((x['company'].casefold(),x['title'].casefold(),x['period'].casefold())==(entry['company'].casefold(),entry['title'].casefold(),entry['period'].casefold()) for x in records):
+            raise ValueError('已有相同公司、職稱及期間的紀錄，請編輯現有經歷。')
+        records.append(entry)
+    else:
+        idx=next((i for i,x in enumerate(records) if x['id']==experience_id),None)
+        if idx is None: raise ValueError('找不到要修改的經歷。')
+        if any(x['id']!=experience_id and (x['company'].casefold(),x['title'].casefold(),x['period'].casefold())==(entry['company'].casefold(),entry['title'].casefold(),entry['period'].casefold()) for x in records):
+            raise ValueError('與另一筆工作經歷重複。')
+        records[idx]=entry
+    return entry
+
+
+def remove_experience(db, experience_id):
+    records=db.get('work_experiences',[])
+    idx=next((i for i,x in enumerate(records) if x['id']==experience_id),None)
+    if idx is None: raise ValueError('找不到要移除的經歷。')
+    return records.pop(idx)
+
+
+def resume_target(db, target_id):
+    if target_id == 'original':
+        return db['original_resume']
+    entry=next((x for x in db['work_experiences'] if x['id']==target_id),None)
+    if entry is None: raise ValueError('找不到要更新的工作經歷。')
+    return entry['details']
+
+
+def preview_resume_patch(current, before, after, source, target_id='original'):
+    # Only a unique, complete line block may be replaced. Never infer a missing match.
+    if not all(isinstance(x,str) and x.strip() for x in (current,before,after,source)):
+        raise ValueError('請提供非空白的原段落與新版文字。')
+    if before == after: raise ValueError('修改前後相同。')
+    if current.count(before)!=1: raise ValueError('原段落必須完整對應且只能出現一次。')
+    start=current.index(before); end=start+len(before)
+    if (start and current[start-1]!='\n') or (end<len(current) and current[end]!='\n'):
+        raise ValueError('請選擇完整行或段落，不要替換半句文字。')
+    if target_id=='original' and current.strip()==before.strip():
+        raise ValueError('不能將局部履歷建議套用為整份個人履歷。')
+    if after not in source: raise ValueError('新版文字必須直接取自已確認的職缺履歷。')
+    n=source.index(after); e=n+len(after)
+    if (n and source[n-1]!='\n') or (e<len(source) and source[e]!='\n'):
+        raise ValueError('新版文字必須是已確認履歷中的完整行。')
+    return current[:start]+after+current[end:]
+
+
+def apply_resume_patch(db, target_id, before, after, application, expected_target, expected_source):
+    source=application.get('final_resume','')
+    if not source or source!=expected_source: raise ValueError('職缺履歷已變更，請重新預覽。')
+    current=resume_target(db,target_id)
+    if current!=expected_target: raise ValueError('個人履歷已變更，請重新預覽。')
+    updated=preview_resume_patch(current,before,after,source,target_id)
+    label='共用履歷文字'
+    if target_id=='original': db['original_resume']=updated
+    else:
+        entry=next(x for x in db['work_experiences'] if x['id']==target_id)
+        label=entry['company']+' · '+entry['title']
+        entry['details']=updated; entry['updated_at']=fact_time()
+    record={'target':target_id,'label':label,'company':application.get('company',''),
+            'title':application.get('title',''),'version':str(len(application.get('history',[]))),
+            'before':before,'after':after,'previous_target':current,'updated_at':fact_time()}
+    db.setdefault('resume_apply_history',[]).append(record)
+    return record
+
+
+def mark_profile_changed(apps, version):
+    for job in apps:
+        if job['history'] and not job['final_resume']:
+            job['needs_revision']=True
+    return version+1
+
+
 def normalize_profile(d):
     if not isinstance(d,dict): raise ValueError('資料格式錯誤')
     resume=text(d['original_resume']); updates=d['confirmed_updates']
@@ -38,9 +125,23 @@ def normalize_profile(d):
     out=[]
     for x in updates:
         if isinstance(x,str): out.append({'fact':x,'evidence':'使用者匯入的確認資料'})
-        elif isinstance(x,dict): out.append({'fact':text(x['fact']),'evidence':text(x['evidence'])})
+        elif isinstance(x,dict):
+            fact={'fact':text(x['fact']),'evidence':text(x['evidence'])}
+            if 'updated_at' in x: fact['updated_at']=text(x['updated_at'])
+            out.append(fact)
         else: raise ValueError('補充資料格式錯誤')
-    return {'original_resume':resume,'confirmed_updates':out}
+    raw=d.get('work_experiences',[])
+    if not isinstance(raw,list): raise ValueError('工作經歷格式錯誤')
+    experiences=[normalize_experience(x) for x in raw]
+    if len({x['id'] for x in experiences})!=len(experiences): raise ValueError('工作經歷識別碼重複')
+    history=d.get('resume_apply_history',[])
+    if not isinstance(history,list): raise ValueError('履歷套用紀錄格式錯誤')
+    fields=('target','label','company','title','version','before','after','previous_target','updated_at')
+    clean_history=[]
+    for record in history:
+        if not isinstance(record,dict): raise ValueError('履歷套用紀錄格式錯誤')
+        clean_history.append({k:text(record[k]) for k in fields})
+    return {'original_resume':resume,'confirmed_updates':out,'work_experiences':experiences,'resume_apply_history':clean_history}
 
 def normalize_application(d):
     if not isinstance(d,dict): raise ValueError('職缺格式錯誤')
@@ -71,7 +172,7 @@ def normalize_application(d):
     return a
 
 def export_workspace(db,apps,profile_version):
-    return deepcopy({'schema_version':2,'profile':db,'applications':apps,'profile_version':profile_version})
+    return deepcopy({'schema_version':4,'profile':db,'applications':apps,'profile_version':profile_version})
 
 def import_workspace(d):
     if 'profile' not in d:

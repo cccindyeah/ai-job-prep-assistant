@@ -6,7 +6,8 @@ from google import genai
 from agents import Agents, PROMPTS
 from workspace import (STAGES,STATUSES,new_db,new_application,completion,next_stage,
                        answered_count,invalidate_final,normalize_application,now,
-                       export_workspace,import_workspace)
+                       export_workspace,import_workspace,save_experience,remove_experience,
+                       mark_profile_changed,fact_time,resume_target,preview_resume_patch,apply_resume_patch)
 
 st.set_page_config(page_title='JobPrep AI｜求職工作台',page_icon='💼',layout='wide')
 st.markdown('''<style>
@@ -34,6 +35,9 @@ st.markdown('''<style>
 </style>''',unsafe_allow_html=True)
 s=st.session_state
 if 'db' not in s: s.db=new_db()
+s.db.setdefault('work_experiences',[])
+s.db.setdefault('resume_apply_history',[])
+if 'experience_form_version' not in s: s.experience_form_version=0
 if 'applications' not in s:
     # Preserve the old single-job session when possible.
     old=s.get('app',{})
@@ -57,10 +61,7 @@ def select_job(job_id,stage=None):
 def create_job(company,title):
     a=new_application(company.strip(),title.strip()); s.applications.append(a); select_job(a['id'])
 def profile_changed():
-    s.profile_version+=1
-    for job in s.applications:
-        if job['history'] and not job['final_resume']:
-            job['needs_revision']=True
+    s.profile_version=mark_profile_changed(s.applications,s.profile_version)
 def key_for(name): return f'{name}_{s.epoch}_{s.active_id or "profile"}'
 def context(a): return {'profile':s.db,'jd':a['jd'],'analysis':a['analysis']}
 def run(fn):
@@ -120,7 +121,7 @@ def fact_panel(scope,a=None):
             confirm=st.form_submit_button('儲存勾選的事實')
         if confirm:
             selected=[x for x,ok in zip(pending,checks) if ok]
-            s.db['confirmed_updates'].extend(selected); s.pending_facts.pop(k,None)
+            s.db['confirmed_updates'].extend([{**x,'updated_at':fact_time()} for x in selected]); s.pending_facts.pop(k,None)
             if selected:
                 profile_changed()
                 if a and scope=='resume':
@@ -130,6 +131,98 @@ def fact_panel(scope,a=None):
                 if a and scope=='interview': a['summary']=''; touch(a)
                 st.success(f'已更新 {len(selected)} 項共用事實。其他職缺的既有履歷不會自動覆蓋。')
             else: st.info('未儲存任何資料。')
+
+def resume_apply_panel(a):
+    if not a.get('final_resume'): return
+    st.subheader('套用至我的個人履歷（選用）')
+    st.caption('將滿意的英文履歷段落同步至共用背景。其他職缺的確認履歷與面試紀錄不會覆蓋。')
+    base=key_for('apply_'+str(len(a['history']))+'_'+str(s.profile_version))
+    labels={'original':'共用個人履歷文字'}
+    labels.update({x['id']:x['company']+' · '+x['title']+' '+x['period'] for x in s.db['work_experiences']})
+    target=st.selectbox('選擇要更新的位置',list(labels),format_func=lambda x:labels[x],key=base+'_target')
+    k=base+'_'+target
+    current=resume_target(s.db,target)
+    source=a['final_resume']
+    if s.pop('apply_notice',False): st.success('已套用至個人履歷。其他職缺的確認版本保留。')
+    with st.expander('查看目前個人履歷與確認版本'):
+        st.text(current);st.markdown('**本職缺已確認版本**');st.markdown(source)
+    if st.button('AI 比對並預覽套用內容',key=k+'_auto',type='secondary',disabled=not current.strip()):
+        result=run(lambda ai:ai.call('resume_apply',{'target_text':current,'target_label':labels[target],'confirmed_resume':source},True))
+        if result is not None:
+            try:
+                before=result['before'];after=result['after']
+                preview_resume_patch(current,before,after,source,target)
+                s[k+'_before']=before;s[k+'_after']=after
+            except (ValueError,KeyError,TypeError): st.warning('無法安全比對段落。請在下方手動貼上對應的完整行。')
+    with st.expander('預覽／手動指定要套用的段落',expanded=True):
+        before=st.text_area('要替換的原段落（完整行，逐字相同）',key=k+'_before',height=120)
+        after=st.text_area('套用已確認版本的英文 bullet（完整行，逐字相同）',key=k+'_after',height=120)
+        if before and after:
+            try:
+                updated=preview_resume_patch(current,before,after,source,target)
+            except ValueError as exc: st.warning(str(exc))
+            else:
+                c1,c2=st.columns(2)
+                c1.markdown('**修改前**');c1.text(before)
+                c2.markdown('**修改後**');c2.text(after)
+                if st.checkbox('查看套用後的完整目標文字',key=k+'_full'): st.text(updated)
+                # Bind confirmation to this exact preview, not a prior edited proposal.
+                import hashlib
+                digest=hashlib.sha256(json.dumps([current,before,after,source],ensure_ascii=False).encode()).hexdigest()[:20]
+                checked=st.checkbox('我確認兩段為同一工作經歷，且新版符合真實經歷、適合作為共用履歷',key=k+'_confirm_'+digest)
+                if st.button('確認套用至我的個人履歷',type='primary',disabled=not checked,key=k+'_commit_'+digest):
+                    try:
+                        apply_resume_patch(s.db,target,before,after,a,current,source)
+                        profile_changed();s.apply_notice=True;st.rerun()
+                    except ValueError as exc: st.warning(str(exc))
+
+
+def experience_panel():
+    st.subheader('工作經歷管理')
+    st.caption('可以直接新增實習、正職、專案或修改既有紀錄。不需要呼叫 AI；儲存即表示你確認這些資訊。所有職缺共用。')
+    if s.pop('experience_notice',''): st.success('工作經歷已更新；既有確認履歷保留，未確認草稿需重新審查。')
+    base=key_for('experience')
+    with st.expander('＋ 新增工作經歷',expanded=not bool(s.db['work_experiences'])):
+        with st.form(base+'_new_'+str(s.experience_form_version)):
+            c1,c2=st.columns(2)
+            company=c1.text_input('公司／組織名稱',placeholder='例如 Manulife')
+            title=c2.text_input('職稱',placeholder='例如 Investment Analyst')
+            period=st.text_input('任職期間（選填）',placeholder='例如 2026/06 – 至今')
+            details=st.text_area('實際工作內容與成果',height=130,placeholder='請描述實際負責的工作、使用工具與有依據的成果。')
+            replaces=st.text_input('若為原始履歷中既有經歷的修正，請指定原公司／職稱／期間（選填）',placeholder='新工作可留空')
+            submit=st.form_submit_button('儲存工作經歷',type='primary')
+        if submit:
+            try:
+                save_experience(s.db,company,title,period,details,replaces)
+                profile_changed();s.experience_form_version+=1;s.experience_notice='saved';st.rerun()
+            except ValueError as exc: st.warning(str(exc))
+    if not s.db['work_experiences']:
+        st.caption('目前沒有獨立管理的工作經歷。原始履歷仍會提供給 AI；如需逐筆管理，可新增或修正對應經歷。')
+    for entry in s.db['work_experiences']:
+        eid=entry['id']; k=base+'_'+eid
+        with st.container(border=True):
+            st.markdown('**工作經歷**');st.write(entry['company']+' · '+entry['title'])
+            if entry['period']: st.caption(entry['period'])
+            st.write(entry['details'])
+            if entry['replaces']: st.caption('修正原履歷：'+entry['replaces'])
+            with st.expander('編輯工作經歷'):
+                with st.form(k+'_edit_'+str(s.experience_form_version)):
+                    c1,c2=st.columns(2)
+                    company=c1.text_input('公司／組織名稱',value=entry['company'])
+                    title=c2.text_input('職稱',value=entry['title'])
+                    period=st.text_input('任職期間（選填）',value=entry['period'])
+                    details=st.text_area('實際工作內容與成果',value=entry['details'],height=130)
+                    replaces=st.text_input('修正原始履歷中的哪段經歷（選填）',value=entry['replaces'])
+                    submit=st.form_submit_button('儲存修改',type='primary')
+                if submit:
+                    try:
+                        save_experience(s.db,company,title,period,details,replaces,eid)
+                        profile_changed();s.experience_form_version+=1;s.experience_notice='saved';st.rerun()
+                    except ValueError as exc: st.warning(str(exc))
+                st.caption('移除本紀錄不會刪除原始履歷或其他已確認的補充事實；如需完全移除，請一併修改那些來源。')
+                checked=st.checkbox('確認移除這筆獨立工作經歷',key=k+'_confirm_delete')
+                if st.button('移除工作經歷',key=k+'_delete',disabled=not checked):
+                    remove_experience(s.db,eid);profile_changed();s.experience_notice='saved';st.rerun()
 
 with st.sidebar:
     st.markdown('## JobPrep AI'); st.caption('你的個人化求職工作台')
@@ -163,7 +256,7 @@ if s.view=='home':
     if not s.db['original_resume']:
         st.info('第一次使用？先建立共用個人資料庫，之後每個職缺都可以重複使用。')
         st.button('建立個人資料 →',type='primary',on_click=go,args=('profile',),key='home_profile')
-    else: st.caption(f'共用個人履歷已建立 · 已確認補充資料 {len(s.db["confirmed_updates"])} 項')
+    else: st.caption(f'共用個人履歷已建立 · 已確認補充資料 {len(s.db["confirmed_updates"])} 項 · 工作經歷 {len(s.db["work_experiences"])} 筆')
     st.subheader('我的求職計畫')
     with st.expander('＋ 新增職缺',expanded=not bool(s.applications)):
         with st.form('new_job',clear_on_submit=True):
@@ -209,15 +302,20 @@ elif s.view=='profile' or s.view=='step0':
     is_step=s.view=='step0'
     banner('Step 01｜建立個人資料庫' if is_step else '個人資料庫','建立可重複使用的背景，所有職缺共用已確認的經歷。')
     if is_step: stepper(a,0)
-    instruction('貼上原始履歷並儲存。','選擇或新增職缺，開始分析目標 JD。')
+    instruction('貼上或更新原始履歷，也可直接新增、編輯工作經歷。','選擇或新增職缺，開始分析目標 JD。')
     resume=st.text_area('原始履歷（可貼英文）',value=s.db['original_resume'],height=270,key=key_for('resume_'+s.view),placeholder='貼上去識別化的學歷、實習、技能及證照…')
-    if st.button('儲存原始履歷',type='primary',disabled=not resume.strip(),key=key_for('save_profile')):
+    if st.button('更新原始履歷' if s.db['original_resume'] else '儲存原始履歷',type='primary',disabled=not resume.strip(),key=key_for('save_profile')):
         if resume.strip()!=s.db['original_resume']:
             s.db['original_resume']=resume.strip();profile_changed();st.success('已儲存。既有求職計畫及履歷版本保留。')
         else: st.info('原始履歷沒有變更。')
     if s.db['original_resume']: st.success('共用個人資料已建立。')
-    if is_step: footer(0,a,bool(s.db['original_resume']),'請先儲存原始履歷。')
-    else: st.button('返回工作台，選擇職缺 →',type='primary',on_click=go,args=('home',))
+    experience_panel()
+    with st.expander(f'履歷套用紀錄（{len(s.db["resume_apply_history"])} 次）'):
+        for record in reversed(s.db['resume_apply_history']):
+            st.markdown('**'+record['label']+'**');st.caption(record['company']+' · '+record['title']+' · V'+record['version']+' · '+record['updated_at'])
+            c1,c2=st.columns(2);c1.text(record['before']);c2.text(record['after'])
+            st.download_button('下載套用前的目標文字',record['previous_target'],file_name='previous_resume_section.txt',key=key_for('apply_backup_'+str(record['updated_at'])))
+        if not s.db['resume_apply_history']: st.caption('尚無套用紀錄。')
     with st.expander('補充或修正個人經歷'): fact_panel('profile')
     with st.expander(f'已確認的補充資料（{len(s.db["confirmed_updates"])} 項）'):
         for i,x in enumerate(s.db['confirmed_updates']):
@@ -227,6 +325,10 @@ elif s.view=='profile' or s.view=='step0':
     with st.expander('僅備份個人資料（不含申請紀錄）'):
         st.download_button('匯出個人資料 JSON',json.dumps(s.db,ensure_ascii=False,indent=2),file_name='candidate_profile.json',mime='application/json')
         st.caption('需要完整備份或匯入時，請回到工作台底部。')
+    if is_step: footer(0,a,bool(s.db['original_resume']),'請先儲存原始履歷。')
+    else:
+        if a: st.button('返回目前職缺 →',type='primary',on_click=select_job,args=(a['id'],))
+        st.button('返回工作台，選擇職缺 →',on_click=go,args=('home',))
 
 elif s.view.startswith('step'):
     i=int(s.view[-1]);done=completion(s.db,a)
@@ -252,6 +354,7 @@ elif s.view.startswith('step'):
         footer(i,a,bool(a['analysis'] and a['advice']),'請先完成分析及履歷修改建議。')
     elif i==2:
         instruction('查看 AI 建議、確認新事實、產生並反覆修改履歷；最後人工確認。','依最終履歷生成專屬面試題。')
+        st.button('＋ 新增／編輯共用工作經歷',on_click=go,args=('profile',),key=key_for('edit_experience_link'))
         with st.expander('AI 初始修改建議與待確認問題',expanded=not a['history']): st.markdown(a['advice'])
         with st.expander('補充或修正個人事實（選用）',expanded=not a['history']): fact_panel('resume',a)
         st.subheader('多輪履歷修改')
@@ -279,6 +382,7 @@ elif s.view.startswith('step'):
                 checked=st.checkbox('我已核對這份履歷，確認符合真實經歷',key=key_for('confirm'+str(len(a['history']))))
                 if st.button('確認最終履歷',type='primary',disabled=not checked): a['final_resume']=v['draft'];touch(a);st.rerun()
             else: st.warning('仍有審查問題，請提出修改要求並重新生成。')
+        if a['final_resume']: resume_apply_panel(a)
         footer(i,a,bool(a['final_resume'] and not a['needs_revision']),'請通過 Reviewer 審查並人工確認最終履歷。')
     elif i==3:
         instruction('產生五道題目，每題作答並取得教練回饋，可反覆練習。','完成五題後，查看面試總結與履歷。')
@@ -307,6 +411,7 @@ elif s.view.startswith('step'):
     elif i==4:
         instruction('查看最終履歷並產生面試總結。','返回工作台，準備其他職缺或匯出成果。')
         st.subheader('最終履歷');st.markdown(a['final_resume']);st.download_button('下載履歷建議',a['final_resume'],file_name='resume_suggestions.md')
+        resume_apply_panel(a)
         st.subheader('面試總結');st.caption(f'已回答 {answered_count(a)}/5 題')
         if st.button('產生面試練習總結',type='primary',disabled=not a['answers']):
             result=run(lambda ai:ai.call('summary',{**context(a),'questions':a['questions'],'answers':a['answers']}))
