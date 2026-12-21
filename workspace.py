@@ -2,12 +2,13 @@
 from copy import deepcopy
 from uuid import uuid4
 from datetime import datetime, timezone
+from profile_resume import is_structured, sync_resume, snapshot, header_for, insert_experience, normalize_layout
 
 STAGES = ['個人資料庫','職缺分析','履歷修改','模擬面試','成果報告']
 STATUSES = ['準備中','已投遞','收到面試邀約','已錄取','未錄取','暫停']
 
 def new_db():
-    return {'original_resume':'','confirmed_updates':[],'work_experiences':[],'resume_apply_history':[]}
+    return {'original_resume':'','confirmed_updates':[],'work_experiences':[],'resume_apply_history':[], 'resume_layout':None, 'profile_history':[]}
 
 def now():
     return datetime.now(timezone.utc).isoformat(timespec='seconds')
@@ -40,6 +41,10 @@ def normalize_experience(d):
     out={k:text(d.get(k,'')).strip() for k in ('company','title','period','details','replaces','id','updated_at')}
     if not all(out[k] for k in ('company','title','details')): raise ValueError('請填寫公司、職稱及工作內容。')
     if not out['id']: raise ValueError('工作經歷缺少識別碼')
+    if 'header' in d:
+        out['header']=text(d['header'])
+        # Imported structured layout must keep verbatim bullet whitespace.
+        out['details']=text(d['details'])
     return out
 
 
@@ -49,13 +54,20 @@ def save_experience(db, company, title, period, details, replaces='', experience
     if experience_id is None:
         if any((x['company'].casefold(),x['title'].casefold(),x['period'].casefold())==(entry['company'].casefold(),entry['title'].casefold(),entry['period'].casefold()) for x in records):
             raise ValueError('已有相同公司、職稱及期間的紀錄，請編輯現有經歷。')
+        if is_structured(db):
+            snapshot(db,'新增工作經歷'); entry['header']=header_for(entry); entry['replaces']=''; insert_experience(db,entry)
         records.append(entry)
     else:
         idx=next((i for i,x in enumerate(records) if x['id']==experience_id),None)
         if idx is None: raise ValueError('找不到要修改的經歷。')
         if any(x['id']!=experience_id and (x['company'].casefold(),x['title'].casefold(),x['period'].casefold())==(entry['company'].casefold(),entry['title'].casefold(),entry['period'].casefold()) for x in records):
             raise ValueError('與另一筆工作經歷重複。')
+        if is_structured(db):
+            snapshot(db,'編輯工作經歷')
+            entry['header']=records[idx]['header'] if all(entry[k]==records[idx][k] for k in ('company','title','period')) else header_for(entry)
+            entry['replaces']=''
         records[idx]=entry
+    sync_resume(db)
     return entry
 
 
@@ -63,11 +75,16 @@ def remove_experience(db, experience_id):
     records=db.get('work_experiences',[])
     idx=next((i for i,x in enumerate(records) if x['id']==experience_id),None)
     if idx is None: raise ValueError('找不到要移除的經歷。')
-    return records.pop(idx)
+    if is_structured(db):
+        snapshot(db,'移除工作經歷')
+        db['resume_layout']=[p for p in db['resume_layout'] if not(p['kind']=='experience' and p['id']==experience_id)]
+        db['confirmed_updates']=[f for f in db['confirmed_updates'] if f.get('experience_id')!=experience_id]
+    removed=records.pop(idx); sync_resume(db); return removed
 
 
 def resume_target(db, target_id):
     if target_id == 'original':
+        if is_structured(db): raise ValueError('請選擇對應工作經歷，完整履歷會同步更新。')
         return db['original_resume']
     entry=next((x for x in db['work_experiences'] if x['id']==target_id),None)
     if entry is None: raise ValueError('找不到要更新的工作經歷。')
@@ -98,6 +115,7 @@ def apply_resume_patch(db, target_id, before, after, application, expected_targe
     current=resume_target(db,target_id)
     if current!=expected_target: raise ValueError('個人履歷已變更，請重新預覽。')
     updated=preview_resume_patch(current,before,after,source,target_id)
+    if is_structured(db): snapshot(db,'套用職缺履歷')
     label='共用履歷文字'
     if target_id=='original': db['original_resume']=updated
     else:
@@ -108,6 +126,7 @@ def apply_resume_patch(db, target_id, before, after, application, expected_targe
             'title':application.get('title',''),'version':str(len(application.get('history',[]))),
             'before':before,'after':after,'previous_target':current,'updated_at':fact_time()}
     db.setdefault('resume_apply_history',[]).append(record)
+    sync_resume(db)
     return record
 
 
@@ -128,6 +147,7 @@ def normalize_profile(d):
         elif isinstance(x,dict):
             fact={'fact':text(x['fact']),'evidence':text(x['evidence'])}
             if 'updated_at' in x: fact['updated_at']=text(x['updated_at'])
+            if 'experience_id' in x: fact['experience_id']=text(x['experience_id'])
             out.append(fact)
         else: raise ValueError('補充資料格式錯誤')
     raw=d.get('work_experiences',[])
@@ -141,7 +161,13 @@ def normalize_profile(d):
     for record in history:
         if not isinstance(record,dict): raise ValueError('履歷套用紀錄格式錯誤')
         clean_history.append({k:text(record[k]) for k in fields})
-    return {'original_resume':resume,'confirmed_updates':out,'work_experiences':experiences,'resume_apply_history':clean_history}
+    result={'original_resume':resume,'confirmed_updates':out,'work_experiences':experiences,'resume_apply_history':clean_history}
+    result['resume_layout']=normalize_layout(result,d.get('resume_layout'))
+    h=d.get('profile_history',[])
+    if not isinstance(h,list) or not all(isinstance(x,dict) and all(isinstance(x.get(k),str) for k in ('updated_at','reason','resume')) for x in h): raise ValueError('履歷歷史格式錯誤')
+    result['profile_history']=deepcopy(h)
+    sync_resume(result)
+    return result
 
 def normalize_application(d):
     if not isinstance(d,dict): raise ValueError('職缺格式錯誤')
@@ -172,7 +198,7 @@ def normalize_application(d):
     return a
 
 def export_workspace(db,apps,profile_version):
-    return deepcopy({'schema_version':4,'profile':db,'applications':apps,'profile_version':profile_version})
+    return deepcopy({'schema_version':6,'profile':db,'applications':apps,'profile_version':profile_version})
 
 def import_workspace(d):
     if 'profile' not in d:
@@ -186,3 +212,17 @@ def import_workspace(d):
     version=d.get('profile_version',0)
     if type(version) is not int or version<0: raise ValueError('版本格式錯誤')
     return db,apps,version
+
+
+def restore_profile_version(db, index):
+    history=db.get('profile_history',[])
+    if type(index) is not int or not 0<=index<len(history): raise ValueError('找不到歷史版本。')
+    previous=history[index]
+    # Validate the entire restored profile before altering current state.
+    restored=normalize_profile({'original_resume':previous['resume'],'confirmed_updates':previous['confirmed_updates'],
+        'work_experiences':previous['experiences'],'resume_layout':previous['layout'],
+        'resume_apply_history':db['resume_apply_history']})
+    snapshot(db,'還原歷史版本前')
+    for k in ('original_resume','confirmed_updates','work_experiences','resume_layout'):
+        db[k]=restored[k]
+    sync_resume(db)
